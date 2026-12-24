@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Raw downloaded cache (re-generated via `npm run sync:data`)
+.cache/
+
+# Logs & editor files
+*.log
+npm-debug.log*
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.env
+.env.local
