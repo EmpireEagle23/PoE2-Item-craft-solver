@@ -67,7 +67,7 @@ export async function syncWithPoe2Scout(current: MarketPrices): Promise<MarketPr
     const activeLeague = currentLeagueObj?.Value ?? current.league;
     const leagueDivine = currentLeagueObj?.DivinePrice;
 
-    const categories = ['currency', 'essences', 'ritual', 'abyss', 'verisium'];
+    const categories = ['currency', 'essences', 'ritual', 'abyss', 'verisium', 'delirium', 'breach', 'incursion'];
     const updatedPrices: Record<CurrencyOrOmenKey, number> = { ...current.pricesExalt };
     let matchedCount = 0;
 

@@ -1,8 +1,6 @@
 import {
   compileModPool,
   CompiledPool,
-  CompiledTarget,
-  getRecombinatorSuccessProb,
   getSingleRollProbabilities,
 } from './probabilities';
 import {
@@ -81,23 +79,6 @@ function getHitCounts(pool: CompiledPool, hitMask: number): { hitP: number; hitS
     }
   }
   return { hitP, hitS };
-}
-
-function estimateSingleDonorCost(
-  pool: CompiledPool,
-  target: CompiledTarget,
-  prices: MarketPrices
-): number {
-  if (target.canGreaterEssence) {
-    return prices.pricesExalt.greater_essence + prices.baseCostExalt;
-  }
-  const sideTotal =
-    target.side === 'prefix' ? pool.totalPrefixPoolWeight : pool.totalSuffixPoolWeight;
-  const p = Math.max(0.002, target.acceptableWeight / sideTotal);
-  const rollPerTry = prices.pricesExalt.transmutation + prices.pricesExalt.augmentation * 0.5;
-  const tries = Math.min(250, 1 / p);
-  const freshBaseCycle = prices.baseCostExalt + rollPerTry;
-  return Math.min(tries * freshBaseCycle, tries * (prices.pricesExalt.chaos * 0.65 + rollPerTry));
 }
 
 function buildInitialDecodedState(
@@ -270,7 +251,9 @@ export function solveCraftPlan(
         histogram: [],
       },
       verdict: 'Your starting item already contains every selected target modifier and tier!',
-      solverNotes: ['Optionally apply Runeforging at the Verisium Anvil or Divine Orbs to perfect numeric rolls.'],
+      solverNotes: [
+        'Optional finishers: Verisium Anvil (Runeforge), Catalysts + Quality, Divine Orbs, or Vaal / Infuser corruption.',
+      ],
       computeTimeMs: Math.round(performance.now() - startMs),
       startedFromCustomItem: true,
     };
@@ -332,22 +315,23 @@ export function solveCraftPlan(
   const baseCost = prices.baseCostExalt;
   const isDet = mode === 'deterministic';
   const isJewel = base.itemClass === 'Jewels';
+  const isJewellery = base.itemClass === 'Rings' || base.itemClass === 'Amulets';
 
-  // Memoize roll probability distributions so we compute ~150 instead of 40,000+!
   const rollProbCache = new Map<string, ReturnType<typeof getSingleRollProbabilities>>();
   const getCachedRollProbs = (
     hitMask: number,
     allowedSide: 'prefix' | 'suffix' | 'both',
-    useHomogenising: boolean,
+    useCatalystFocus: boolean,
     minModIlvlFloor: number
   ) => {
-    const key = `${hitMask}|${allowedSide}|${useHomogenising ? 1 : 0}|${minModIlvlFloor}`;
+    const key = `${hitMask}|${allowedSide}|${useCatalystFocus ? 1 : 0}|${minModIlvlFloor}`;
     let res = rollProbCache.get(key);
     if (!res) {
-      const activeTags = useHomogenising
+      // Catalysing Exaltation biases roll pool toward tags of unhit target mods
+      const activeTags = useCatalystFocus
         ? new Set(
             pool.targets
-              .filter((t) => (hitMask & (1 << t.index)) !== 0)
+              .filter((t) => (hitMask & (1 << t.index)) === 0)
               .flatMap((t) => t.group.tags)
           )
         : undefined;
@@ -367,7 +351,7 @@ export function solveCraftPlan(
     s: DecodedState,
     nextRarity: 1 | 2,
     allowedSide: 'prefix' | 'suffix' | 'both',
-    useHomogenising: boolean,
+    useCatalystFocus: boolean,
     minModIlvlFloor = 0,
     forceEssenceBit?: 0 | 1,
     forceDesecrateBit?: 0 | 1,
@@ -394,7 +378,7 @@ export function solveCraftPlan(
     const { hitProbs, junkPrefixProb, junkSuffixProb } = getCachedRollProbs(
       s.hitMask,
       effectiveSide,
-      useHomogenising,
+      useCatalystFocus,
       minModIlvlFloor
     );
 
@@ -503,20 +487,36 @@ export function solveCraftPlan(
 
     // ===================== NORMAL (rarity === 0) =====================
     if (s.rarity === 0) {
-      const transmuteTrans = buildAddModTransitions(s, 1, 'both', false);
-      if (transmuteTrans.length > 0) {
-        actions.push({
-          id: 'transmutation',
-          title: 'Orb of Transmutation',
-          actionSummary: 'Upgrade Normal -> Magic (1 mod)',
-          currencyKey: 'transmutation',
-          omenKeys: [],
-          cost: p.transmutation,
-          effectiveCost: p.transmutation * riskMult(0, 0.25) + rngPenalty,
-          isDeterministic: false,
-          rationale: 'Cheaply fish for an initial target prefix or suffix on a Magic base.',
-          transitions: transmuteTrans,
-        });
+      const transmuteTiers: {
+        key: CurrencyOrOmenKey;
+        title: string;
+        floor: number;
+        cost: number;
+      }[] = [
+        { key: 'transmutation', title: 'Orb of Transmutation', floor: 0, cost: p.transmutation },
+        { key: 'greater_transmutation', title: 'Greater Transmutation', floor: 55, cost: p.greater_transmutation },
+        { key: 'perfect_transmutation', title: 'Perfect Transmutation', floor: 70, cost: p.perfect_transmutation },
+      ];
+
+      for (const tt of transmuteTiers) {
+        const trans = buildAddModTransitions(s, 1, 'both', false, tt.floor);
+        if (trans.length > 0) {
+          actions.push({
+            id: tt.key,
+            title: tt.title,
+            actionSummary: `Normal -> Magic (1 mod${tt.floor > 0 ? `, ilvl ${tt.floor}+` : ''})`,
+            currencyKey: tt.key,
+            omenKeys: [],
+            cost: tt.cost,
+            effectiveCost: tt.cost * riskMult(0, 0.25) + rngPenalty,
+            isDeterministic: false,
+            rationale:
+              tt.floor > 0
+                ? `Filters out low-level tiers below ilvl ${tt.floor} when fishing for your opener.`
+                : 'Cheaply fish for an initial target prefix or suffix on a Magic base.',
+            transitions: trans,
+          });
+        }
       }
 
       if (!isJewel) {
@@ -549,93 +549,106 @@ export function solveCraftPlan(
           });
         }
       }
-
-      const regularTargets = pool.targets.filter((t) => !t.group.desecratedExclusive);
-      if (regularTargets.length >= 2) {
-        for (let i = 0; i < regularTargets.length; i++) {
-          for (let j = i + 1; j < regularTargets.length; j++) {
-            const tA = regularTargets[i];
-            const tB = regularTargets[j];
-            const prob = getRecombinatorSuccessProb(tA, tB);
-            const donorCost =
-              estimateSingleDonorCost(pool, tA, prices) +
-              estimateSingleDonorCost(pool, tB, prices) +
-              p.recombinator;
-            const nextId = addState({
-              ...s,
-              rarity: 2,
-              hitMask: (1 << tA.index) | (1 << tB.index),
-              junkP: 0,
-              junkS: 0,
-              fracState: 0,
-              essenceUsed: tA.canGreaterEssence || tB.canGreaterEssence ? 1 : 0,
-              desecratedUsed: 0,
-            });
-            actions.push({
-              id: `recomb_${tA.group.id}_${tB.group.id}`,
-              title: `Recombine ${tA.group.shortLabel} + ${tB.group.shortLabel}`,
-              actionSummary: `Merge 1-mod ${tA.group.shortLabel} & ${tB.group.shortLabel} donors in Recombinator`,
-              currencyKey: 'recombinator',
-              omenKeys: [],
-              cost: donorCost,
-              effectiveCost: donorCost * (isDet ? 0.78 : 1),
-              isDeterministic: false,
-              rationale: `Produces a clean 2-mod Rare with ZERO junk mods (${Math.round(prob * 100)}% merge rate), ideal before Fracturing, Forgemarking, or Omen crafting.`,
-              transitions: [
-                {
-                  nextStateId: nextId,
-                  prob,
-                  outcomeType: nextId === GOAL_ID ? 'complete' : 'advance',
-                  label: `Clean 2-mod Rare (${tA.group.shortLabel} + ${tB.group.shortLabel})`,
-                },
-                {
-                  nextStateId: FRESH_START_ID,
-                  prob: 1 - prob,
-                  outcomeType: 'reset',
-                  label: 'Recombinator failed — prepare next donors',
-                },
-              ],
-            });
-          }
-        }
-      }
     }
 
     // ===================== MAGIC (rarity === 1) =====================
     if (s.rarity === 1) {
       if (totalMods === 1) {
         const augSide = hitP + s.junkP === 0 ? 'prefix' : 'suffix';
-        const augTrans = buildAddModTransitions(s, 1, augSide, false);
-        if (augTrans.length > 0) {
-          actions.push({
-            id: 'augmentation',
-            title: 'Orb of Augmentation',
-            actionSummary: `Add 2nd Magic mod (${augSide})`,
-            currencyKey: 'augmentation',
-            omenKeys: [],
-            cost: p.augmentation,
-            effectiveCost: p.augmentation * riskMult(0, 0.2) + rngPenalty,
-            isDeterministic: false,
-            rationale: `Fills the open Magic ${augSide} slot cheaply before Regaling.`,
-            transitions: augTrans,
-          });
+        const augTiers: {
+          key: CurrencyOrOmenKey;
+          title: string;
+          floor: number;
+          cost: number;
+        }[] = [
+          { key: 'augmentation', title: 'Orb of Augmentation', floor: 0, cost: p.augmentation },
+          { key: 'greater_augmentation', title: 'Greater Augmentation', floor: 55, cost: p.greater_augmentation },
+          { key: 'perfect_augmentation', title: 'Perfect Augmentation', floor: 70, cost: p.perfect_augmentation },
+        ];
+
+        for (const at of augTiers) {
+          const augTrans = buildAddModTransitions(s, 1, augSide, false, at.floor);
+          if (augTrans.length > 0) {
+            actions.push({
+              id: at.key,
+              title: at.title,
+              actionSummary: `Add 2nd Magic mod (${augSide}${at.floor > 0 ? `, ilvl ${at.floor}+` : ''})`,
+              currencyKey: at.key,
+              omenKeys: [],
+              cost: at.cost,
+              effectiveCost: at.cost * riskMult(0, 0.2) + rngPenalty,
+              isDeterministic: false,
+              rationale: `Fills the open Magic ${augSide} slot before Regaling.`,
+              transitions: augTrans,
+            });
+          }
         }
       }
 
-      const regalTrans = buildAddModTransitions(s, 2, 'both', false);
-      if (regalTrans.length > 0) {
-        actions.push({
-          id: 'regal',
-          title: 'Regal Orb',
-          actionSummary: 'Upgrade Magic -> Rare (+1 random mod)',
-          currencyKey: 'regal',
-          omenKeys: [],
-          cost: p.regal,
-          effectiveCost: p.regal * riskMult(0, 0.35) + rngPenalty,
-          isDeterministic: false,
-          rationale: 'Promotes Magic base to Rare so Exalts, Omens, Forgemarks, and Fracturing become available.',
-          transitions: regalTrans,
-        });
+      // Regal tiers + Sinistral/Dextral Coronation Omens
+      const regalTiers: {
+        key: CurrencyOrOmenKey;
+        title: string;
+        floor: number;
+        cost: number;
+      }[] = [
+        { key: 'regal', title: 'Regal Orb', floor: 0, cost: p.regal },
+        { key: 'greater_regal', title: 'Greater Regal Orb', floor: 55, cost: p.greater_regal },
+        { key: 'perfect_regal', title: 'Perfect Regal Orb', floor: 70, cost: p.perfect_regal },
+      ];
+
+      for (const rt of regalTiers) {
+        const regalTrans = buildAddModTransitions(s, 2, 'both', false, rt.floor);
+        if (regalTrans.length > 0) {
+          actions.push({
+            id: rt.key,
+            title: rt.title,
+            actionSummary: `Magic -> Rare (+1 mod${rt.floor > 0 ? `, ilvl ${rt.floor}+` : ''})`,
+            currencyKey: rt.key,
+            omenKeys: [],
+            cost: rt.cost,
+            effectiveCost: rt.cost * riskMult(0, 0.35) + rngPenalty,
+            isDeterministic: false,
+            rationale: 'Promotes Magic base to Rare so Exalts, Omens, Forgemarks, Alloys, and Fracturing unlock.',
+            transitions: regalTrans,
+          });
+        }
+
+        if (pool.prefixTargets.some((t) => (s.hitMask & (1 << t.index)) === 0)) {
+          const sinRegal = buildAddModTransitions(s, 2, 'prefix', false, rt.floor);
+          if (sinRegal.length > 0) {
+            actions.push({
+              id: `${rt.key}_sin_coronation`,
+              title: `Sinistral Coronation + ${rt.title}`,
+              actionSummary: `${rt.title} + Omen of Sinistral Coronation (Prefix only)`,
+              currencyKey: rt.key,
+              omenKeys: ['omen_sinistral_coronation'],
+              cost: rt.cost + p.omen_sinistral_coronation,
+              effectiveCost: (rt.cost + p.omen_sinistral_coronation) * (isDet ? 0.85 : 1),
+              isDeterministic: false,
+              rationale: 'Guarantees the Regal mod lands on Prefix.',
+              transitions: sinRegal,
+            });
+          }
+        }
+
+        if (pool.suffixTargets.some((t) => (s.hitMask & (1 << t.index)) === 0)) {
+          const dexRegal = buildAddModTransitions(s, 2, 'suffix', false, rt.floor);
+          if (dexRegal.length > 0) {
+            actions.push({
+              id: `${rt.key}_dex_coronation`,
+              title: `Dextral Coronation + ${rt.title}`,
+              actionSummary: `${rt.title} + Omen of Dextral Coronation (Suffix only)`,
+              currencyKey: rt.key,
+              omenKeys: ['omen_dextral_coronation'],
+              cost: rt.cost + p.omen_dextral_coronation,
+              effectiveCost: (rt.cost + p.omen_dextral_coronation) * (isDet ? 0.85 : 1),
+              isDeterministic: false,
+              rationale: 'Guarantees the Regal mod lands on Suffix.',
+              transitions: dexRegal,
+            });
+          }
+        }
       }
 
       if (!isJewel && s.essenceUsed === 0) {
@@ -679,7 +692,7 @@ export function solveCraftPlan(
       const openS = maxPerSide - (hitS + s.junkS);
       const openTotal = openP + openS;
 
-      // 1. Exalted Orb tiers + Omen combos
+      // 1. Exalted Orb tiers + Directional & Catalysing Omen combos
       if (openTotal > 0) {
         const exaltTiers: {
           key: CurrencyOrOmenKey;
@@ -747,36 +760,32 @@ export function solveCraftPlan(
           }
         }
 
-        if (s.hitMask !== 0) {
-          const homoTrans = buildAddModTransitions(s, 2, 'both', true);
-          if (homoTrans.length > 0) {
+        // Catalysing Exaltation on Rings & Amulets (consumes Catalyst quality to bias matching tags)
+        if (isJewellery) {
+          const catTrans = buildAddModTransitions(s, 2, 'both', true);
+          if (catTrans.length > 0) {
             actions.push({
-              id: 'exalted_homogenising',
-              title: 'Homogenising Exaltation',
-              actionSummary: 'Exalted Orb + Omen of Homogenising Exaltation',
+              id: 'exalted_catalysing',
+              title: 'Catalyst + Catalysing Exaltation',
+              actionSummary: 'Apply Catalyst quality + Omen of Catalysing Exaltation + Exalted Orb',
               currencyKey: 'exalted',
-              omenKeys: ['omen_homogenising_exalt'],
-              cost: p.exalted + p.omen_homogenising_exalt,
-              effectiveCost: (p.exalted + p.omen_homogenising_exalt) * (isDet ? 0.82 : 1),
+              omenKeys: ['omen_catalysing_exalt'],
+              cost: p.exalted + p.catalyst + p.omen_catalysing_exalt,
+              effectiveCost: (p.exalted + p.catalyst + p.omen_catalysing_exalt) * (isDet ? 0.8 : 1),
               isDeterministic: false,
-              rationale: 'Restricts the Exalt pool to modifiers sharing tags with your existing mods, boosting odds.',
-              transitions: homoTrans,
+              rationale: 'Consumes Catalyst quality on Ring/Amulet to heavily favor modifiers matching your target tags.',
+              transitions: catTrans,
             });
           }
         }
       }
 
-      // Compute removable mods (accounting for fractured slot!)
       const lockedHitP = s.fracState === 1 ? 1 : 0;
       const lockedHitS = s.fracState === 2 ? 1 : 0;
-      // If fracState === 3 (fractured junk), 1 junk mod cannot be removed
-      const lockedJunkP = s.fracState === 3 && s.junkP > 0 && s.junkS === 0 ? 1 : 0;
-      const lockedJunkS = s.fracState === 3 && s.junkS > 0 && s.junkP === 0 ? 1 : 0;
       const remHitP = hitP - lockedHitP;
       const remHitS = hitS - lockedHitS;
       const remJunkP = Math.max(0, s.junkP - (s.fracState === 3 ? (s.junkP > 0 && s.junkS === 0 ? 1 : 0) : 0));
       const remJunkS = Math.max(0, s.junkS - (s.fracState === 3 ? (s.junkS > 0 && s.junkP === 0 ? 1 : 0) : 0));
-      // When fracState===3 and both junkP>0 & junkS>0, conservatively treat 1 junk on the larger side as locked
       const effJunkP =
         s.fracState === 3 && s.junkP > 0 && s.junkS > 0 && s.junkP >= s.junkS
           ? s.junkP - 1
@@ -789,7 +798,7 @@ export function solveCraftPlan(
       const removableS = remHitS + effJunkS;
       const removableTotal = removableP + removableS;
 
-      // 2. Forgemark (Varric's Reforging Bench) — only on unfractured Rare with >=1 junk mod!
+      // 2. Forgemarks (Varric's Reforging Bench) on unfractured Rare with junk
       if (!isJewel && s.fracState === 0 && s.junkP + s.junkS > 0) {
         const forgeConfigs: {
           key: CurrencyOrOmenKey;
@@ -798,6 +807,7 @@ export function solveCraftPlan(
           cost: number;
         }[] = [
           { key: 'forgemark', title: 'Forgemark Reforge', floor: 0, cost: p.forgemark },
+          { key: 'forgemark_greater', title: 'Greater Forgemark (35+)', floor: 35, cost: p.forgemark_greater },
           { key: 'forgemark_sovereign', title: 'Sovereign Forgemark (50+)', floor: 50, cost: p.forgemark_sovereign },
         ];
 
@@ -863,14 +873,74 @@ export function solveCraftPlan(
         }
       }
 
-      // 3. Perfect Essence (+ Optional Crystallisation)
-      if (!isJewel && s.essenceUsed === 0 && removableTotal > 0) {
+      // 3. Verisium Resistance Fluxes (convert junk Ele Res suffix into target Fire/Cold/Lightning/Chaos Res)
+      if (!isJewel && effJunkS > 0) {
+        const resTargets = pool.suffixTargets.filter(
+          (t) =>
+            (s.hitMask & (1 << t.index)) === 0 &&
+            (t.group.tags.includes('resistance') || t.group.tags.includes('chaos'))
+        );
+        for (const rt of resTargets) {
+          const isChaos = rt.group.tags.includes('chaos');
+          const fluxKey: CurrencyOrOmenKey = isChaos
+            ? 'void_flux'
+            : rt.group.tags.includes('fire')
+            ? 'blazing_flux'
+            : rt.group.tags.includes('cold')
+            ? 'chilling_flux'
+            : 'crackling_flux';
+          const fluxTitle = isChaos
+            ? 'Void Flux'
+            : fluxKey === 'blazing_flux'
+            ? 'Blazing Flux'
+            : fluxKey === 'chilling_flux'
+            ? 'Chilling Flux'
+            : 'Crackling Flux';
+          // Approximate probability that an existing junk suffix is a convertible Ele Res (~28%)
+          const pEleRes = 0.28;
+          const hitId = addState({
+            ...s,
+            hitMask: s.hitMask | (1 << rt.index),
+            junkS: s.junkS - 1,
+          });
+          actions.push({
+            id: `flux_${rt.group.id}`,
+            title: `${fluxTitle} -> ${rt.group.shortLabel}`,
+            actionSummary: `Convert an Elemental Resistance suffix into ${rt.group.shortLabel}`,
+            currencyKey: fluxKey,
+            omenKeys: [],
+            cost: p[fluxKey],
+            effectiveCost: p[fluxKey] * (isDet ? 0.85 : 1),
+            isDeterministic: true,
+            rationale:
+              'If your item currently has a wrong Elemental Resistance suffix, a Flux deterministically converts it into your target Resistance at the same tier.',
+            transitions: [
+              {
+                nextStateId: hitId,
+                prob: pEleRes,
+                outcomeType: hitId === GOAL_ID ? 'complete' : 'advance',
+                label: `Converted Elemental Res -> ${rt.group.shortLabel}`,
+              },
+              {
+                nextStateId: id,
+                prob: 1 - pEleRes,
+                outcomeType: 'neutral',
+                label: 'No convertible Elemental Res on item',
+              },
+            ],
+          });
+        }
+      }
+
+      // 4. Perfect Essence, Essence of the Breach (Fractured!), & Verisium Alloy (+ Crystallisation Omens)
+      if (!isJewel && removableTotal > 0) {
         for (const t of pool.targets) {
-          if (!t.canPerfectEssence) continue;
           if ((s.hitMask & (1 << t.index)) !== 0) continue;
 
-          const buildPerfectEssenceTransitions = (
-            removeScope: 'any' | 'prefix' | 'suffix'
+          const buildReplacementTransitions = (
+            removeScope: 'any' | 'prefix' | 'suffix',
+            setsEssenceUsed: 0 | 1,
+            fracturesAddedMod: boolean
           ): Transition[] => {
             const sideFull =
               t.side === 'prefix' ? hitP + s.junkP >= maxPerSide : hitS + s.junkS >= maxPerSide;
@@ -881,19 +951,26 @@ export function solveCraftPlan(
             const poolTot = poolP + poolS;
             if (poolTot <= 0) return [];
 
+            const nextFrac: 0 | 1 | 2 | 3 = fracturesAddedMod
+              ? t.side === 'prefix'
+                ? 1
+                : 2
+              : s.fracState;
+
             const out: Transition[] = [];
             if (poolP > 0 && effJunkP > 0) {
               const nextId = addState({
                 ...s,
                 hitMask: s.hitMask | (1 << t.index),
                 junkP: s.junkP - 1,
-                essenceUsed: 1,
+                fracState: nextFrac,
+                essenceUsed: setsEssenceUsed,
               });
               out.push({
                 nextStateId: nextId,
                 prob: effJunkP / poolTot,
                 outcomeType: nextId === GOAL_ID ? 'complete' : 'advance',
-                label: `Added ${t.group.shortLabel}, stripped junk prefix`,
+                label: `Added ${t.group.shortLabel}${fracturesAddedMod ? ' (Fractured)' : ''}, stripped junk prefix`,
               });
             }
             if (poolS > 0 && effJunkS > 0) {
@@ -901,13 +978,14 @@ export function solveCraftPlan(
                 ...s,
                 hitMask: s.hitMask | (1 << t.index),
                 junkS: s.junkS - 1,
-                essenceUsed: 1,
+                fracState: nextFrac,
+                essenceUsed: setsEssenceUsed,
               });
               out.push({
                 nextStateId: nextId,
                 prob: effJunkS / poolTot,
                 outcomeType: nextId === GOAL_ID ? 'complete' : 'advance',
-                label: `Added ${t.group.shortLabel}, stripped junk suffix`,
+                label: `Added ${t.group.shortLabel}${fracturesAddedMod ? ' (Fractured)' : ''}, stripped junk suffix`,
               });
             }
             if (poolP > 0 && remHitP > 0 && !(sideFull && t.side === 'suffix')) {
@@ -920,7 +998,8 @@ export function solveCraftPlan(
                 const nextId = addState({
                   ...s,
                   hitMask: nextMask,
-                  essenceUsed: 1,
+                  fracState: nextFrac,
+                  essenceUsed: setsEssenceUsed,
                 });
                 out.push({
                   nextStateId: nextId,
@@ -940,7 +1019,8 @@ export function solveCraftPlan(
                 const nextId = addState({
                   ...s,
                   hitMask: nextMask,
-                  essenceUsed: 1,
+                  fracState: nextFrac,
+                  essenceUsed: setsEssenceUsed,
                 });
                 out.push({
                   nextStateId: nextId,
@@ -957,73 +1037,148 @@ export function solveCraftPlan(
             return out;
           };
 
-          if (removableP > 0) {
-            const tr = buildPerfectEssenceTransitions('prefix');
-            if (tr.length > 0) {
-              const safe = remHitP === 0;
-              actions.push({
-                id: `perf_ess_sin_${t.group.id}`,
-                title: `Perfect Essence (${t.group.shortLabel}) + Sinistral Cryst.`,
-                actionSummary: `Omen of Sinistral Crystallisation + Perfect Essence -> ${t.group.shortLabel}`,
-                currencyKey: 'perfect_essence',
-                omenKeys: ['omen_sinistral_crystallisation'],
-                cost: p.perfect_essence + p.omen_sinistral_crystallisation,
-                effectiveCost:
-                  (p.perfect_essence + p.omen_sinistral_crystallisation) *
-                  (isDet && safe ? 0.65 : 1),
-                isDeterministic: safe,
-                rationale: safe
-                  ? `100% safe deterministic add of ${t.group.shortLabel} by sacrificing only a junk Prefix.`
-                  : `Guarantees ${t.group.shortLabel} while protecting all Suffixes.`,
-                transitions: tr,
-              });
+          if (t.canPerfectEssence && s.essenceUsed === 0) {
+            if (removableP > 0) {
+              const tr = buildReplacementTransitions('prefix', 1, false);
+              if (tr.length > 0) {
+                const safe = remHitP === 0;
+                actions.push({
+                  id: `perf_ess_sin_${t.group.id}`,
+                  title: `Perfect Essence (${t.group.shortLabel}) + Sinistral Cryst.`,
+                  actionSummary: `Omen of Sinistral Crystallisation + Perfect Essence -> ${t.group.shortLabel}`,
+                  currencyKey: 'perfect_essence',
+                  omenKeys: ['omen_sinistral_crystallisation'],
+                  cost: p.perfect_essence + p.omen_sinistral_crystallisation,
+                  effectiveCost:
+                    (p.perfect_essence + p.omen_sinistral_crystallisation) *
+                    (isDet && safe ? 0.65 : 1),
+                  isDeterministic: safe,
+                  rationale: safe
+                    ? `100% safe deterministic add of ${t.group.shortLabel} by sacrificing only a junk Prefix.`
+                    : `Guarantees ${t.group.shortLabel} while protecting all Suffixes.`,
+                  transitions: tr,
+                });
+              }
+            }
+
+            if (removableS > 0) {
+              const tr = buildReplacementTransitions('suffix', 1, false);
+              if (tr.length > 0) {
+                const safe = remHitS === 0;
+                actions.push({
+                  id: `perf_ess_dex_${t.group.id}`,
+                  title: `Perfect Essence (${t.group.shortLabel}) + Dextral Cryst.`,
+                  actionSummary: `Omen of Dextral Crystallisation + Perfect Essence -> ${t.group.shortLabel}`,
+                  currencyKey: 'perfect_essence',
+                  omenKeys: ['omen_dextral_crystallisation'],
+                  cost: p.perfect_essence + p.omen_dextral_crystallisation,
+                  effectiveCost:
+                    (p.perfect_essence + p.omen_dextral_crystallisation) *
+                    (isDet && safe ? 0.65 : 1),
+                  isDeterministic: safe,
+                  rationale: safe
+                    ? `100% safe deterministic add of ${t.group.shortLabel} by sacrificing only a junk Suffix.`
+                    : `Guarantees ${t.group.shortLabel} while protecting all Prefixes.`,
+                  transitions: tr,
+                });
+              }
+            }
+
+            if (remHitP + remHitS === 0) {
+              const tr = buildReplacementTransitions('any', 1, false);
+              if (tr.length > 0) {
+                actions.push({
+                  id: `perf_ess_raw_${t.group.id}`,
+                  title: `Perfect Essence (${t.group.shortLabel})`,
+                  actionSummary: `Perfect Essence -> guaranteed ${t.group.shortLabel} (sacrifices 1 junk)`,
+                  currencyKey: 'perfect_essence',
+                  omenKeys: [],
+                  cost: p.perfect_essence,
+                  effectiveCost: p.perfect_essence * (isDet ? 0.68 : 1),
+                  isDeterministic: true,
+                  rationale: `All removable mods are junk, so Perfect Essence deterministically adds ${t.group.shortLabel}.`,
+                  transitions: tr,
+                });
+              }
             }
           }
 
-          if (removableS > 0) {
-            const tr = buildPerfectEssenceTransitions('suffix');
-            if (tr.length > 0) {
-              const safe = remHitS === 0;
-              actions.push({
-                id: `perf_ess_dex_${t.group.id}`,
-                title: `Perfect Essence (${t.group.shortLabel}) + Dextral Cryst.`,
-                actionSummary: `Omen of Dextral Crystallisation + Perfect Essence -> ${t.group.shortLabel}`,
-                currencyKey: 'perfect_essence',
-                omenKeys: ['omen_dextral_crystallisation'],
-                cost: p.perfect_essence + p.omen_dextral_crystallisation,
-                effectiveCost:
-                  (p.perfect_essence + p.omen_dextral_crystallisation) *
-                  (isDet && safe ? 0.65 : 1),
-                isDeterministic: safe,
-                rationale: safe
-                  ? `100% safe deterministic add of ${t.group.shortLabel} by sacrificing only a junk Suffix.`
-                  : `Guarantees ${t.group.shortLabel} while protecting all Prefixes.`,
-                transitions: tr,
-              });
+          // Verisium Alloy for non-essence or any core stat (pairs with Crystallisation Omens without Essence lock!)
+          if (!t.group.desecratedExclusive && t.group.tags.some((tg) => ['speed', 'defences', 'attribute', 'resistance', 'crit'].includes(tg))) {
+            if (removableP > 0 && remHitP === 0) {
+              const tr = buildReplacementTransitions('prefix', s.essenceUsed, false);
+              if (tr.length > 0) {
+                actions.push({
+                  id: `alloy_sin_${t.group.id}`,
+                  title: `Verisium Alloy (${t.group.shortLabel}) + Sinistral Cryst.`,
+                  actionSummary: `Omen of Sinistral Crystallisation + Verisium Alloy -> ${t.group.shortLabel}`,
+                  currencyKey: 'verisium_alloy',
+                  omenKeys: ['omen_sinistral_crystallisation'],
+                  cost: p.verisium_alloy + p.omen_sinistral_crystallisation,
+                  effectiveCost: (p.verisium_alloy + p.omen_sinistral_crystallisation) * (isDet ? 0.68 : 1),
+                  isDeterministic: true,
+                  rationale: `Verisium Alloy pairs with Sinistral Crystallisation to deterministically add ${t.group.shortLabel} while keeping Suffixes intact.`,
+                  transitions: tr,
+                });
+              }
             }
-          }
-
-          if (remHitP + remHitS === 0 && removableTotal > 0) {
-            const tr = buildPerfectEssenceTransitions('any');
-            if (tr.length > 0) {
-              actions.push({
-                id: `perf_ess_raw_${t.group.id}`,
-                title: `Perfect Essence (${t.group.shortLabel})`,
-                actionSummary: `Perfect Essence -> guaranteed ${t.group.shortLabel} (sacrifices 1 junk)`,
-                currencyKey: 'perfect_essence',
-                omenKeys: [],
-                cost: p.perfect_essence,
-                effectiveCost: p.perfect_essence * (isDet ? 0.68 : 1),
-                isDeterministic: true,
-                rationale: `All removable mods are junk (or fractured-safe), so raw Perfect Essence deterministically adds ${t.group.shortLabel}.`,
-                transitions: tr,
-              });
+            if (removableS > 0 && remHitS === 0) {
+              const tr = buildReplacementTransitions('suffix', s.essenceUsed, false);
+              if (tr.length > 0) {
+                actions.push({
+                  id: `alloy_dex_${t.group.id}`,
+                  title: `Verisium Alloy (${t.group.shortLabel}) + Dextral Cryst.`,
+                  actionSummary: `Omen of Dextral Crystallisation + Verisium Alloy -> ${t.group.shortLabel}`,
+                  currencyKey: 'verisium_alloy',
+                  omenKeys: ['omen_dextral_crystallisation'],
+                  cost: p.verisium_alloy + p.omen_dextral_crystallisation,
+                  effectiveCost: (p.verisium_alloy + p.omen_dextral_crystallisation) * (isDet ? 0.68 : 1),
+                  isDeterministic: true,
+                  rationale: `Verisium Alloy pairs with Dextral Crystallisation to deterministically add ${t.group.shortLabel} while keeping Prefixes intact.`,
+                  transitions: tr,
+                });
+              }
             }
           }
         }
       }
 
-      // 4. Fracturing Orb (4+ mods)
+      // 5. Fracturing Orb (4+ mods) or Potent Liquid Contempt (Rare Jewels)
+      if (isJewel && s.fracState === 0 && totalMods >= 2 && hitP + hitS > 0 && effJunkP + effJunkS > 0) {
+        for (const t of pool.targets) {
+          if ((s.hitMask & (1 << t.index)) !== 0) continue;
+          const canReplaceP = effJunkP > 0 && (t.side === 'prefix' || hitP + s.junkP < maxPerSide);
+          const canReplaceS = effJunkS > 0 && (t.side === 'suffix' || hitS + s.junkS < maxPerSide);
+          if (!canReplaceP && !canReplaceS) continue;
+          const nextId = addState({
+            ...s,
+            hitMask: s.hitMask | (1 << t.index),
+            junkP: effJunkP > 0 ? s.junkP - 1 : s.junkP,
+            junkS: effJunkP === 0 && effJunkS > 0 ? s.junkS - 1 : s.junkS,
+            fracState: t.side === 'prefix' ? 1 : 2,
+          });
+          actions.push({
+            id: `liquid_contempt_${t.group.id}`,
+            title: `Potent Liquid Contempt (${t.group.shortLabel})`,
+            actionSummary: `Replaces 1 mod on Rare Jewel with Fractured ${t.group.shortLabel}`,
+            currencyKey: 'liquid_contempt',
+            omenKeys: [],
+            cost: p.liquid_contempt,
+            effectiveCost: p.liquid_contempt * (isDet ? 0.7 : 1),
+            isDeterministic: remHitP + remHitS === 0,
+            rationale: 'Delirium Potent Liquid Contempt injects a guaranteed Fractured modifier onto a Rare Jewel.',
+            transitions: [
+              {
+                nextStateId: nextId,
+                prob: 1,
+                outcomeType: nextId === GOAL_ID ? 'complete' : 'advance',
+                label: `Fractured ${t.group.shortLabel}`,
+              },
+            ],
+          });
+        }
+      }
+
       if (!isJewel && s.fracState === 0 && totalMods >= 4 && hitP + hitS > 0) {
         const trans: Transition[] = [];
         if (hitP > 0) {
@@ -1069,49 +1224,97 @@ export function solveCraftPlan(
         });
       }
 
-      // 5. Desecration + Omen of Light
+      // 6. Abyssal Desecration + Necromancy Omens + Abyssal Echoes + Omen of Light
       if (s.desecratedUsed === 0 && openTotal > 0) {
         for (const t of pool.targets) {
           if (!t.canDesecrate || (s.hitMask & (1 << t.index)) !== 0) continue;
           const canFit = t.side === 'prefix' ? openP > 0 : openS > 0;
           if (!canFit) continue;
 
-          const hitState = addState({
-            ...s,
-            hitMask: s.hitMask | (1 << t.index),
-            desecratedUsed: 1,
-          });
-          const missState = addState({
-            ...s,
-            junkP: t.side === 'prefix' ? s.junkP + 1 : s.junkP,
-            junkS: t.side === 'suffix' ? s.junkS + 1 : s.junkS,
-            desecratedUsed: 1,
-          });
-          actions.push({
-            id: `desecrate_${t.group.id}`,
-            title: `Desecrate (${t.group.shortLabel})`,
-            actionSummary: `Abyssal Desecration Bone -> 3-choice unveil for ${t.group.shortLabel}`,
-            currencyKey: 'desecrate_bone',
-            omenKeys: [],
-            cost: p.desecrate_bone,
-            effectiveCost: p.desecrate_bone * (isDet ? 0.76 : 1),
-            isDeterministic: false,
-            rationale: `3-choice Desecrated unveil gives ${Math.round(t.desecrateHitProb * 100)}% hit rate and can be cleanly undone with Omen of Light.`,
-            transitions: [
-              {
-                nextStateId: hitState,
-                prob: t.desecrateHitProb,
-                outcomeType: hitState === GOAL_ID ? 'complete' : 'advance',
-                label: `Unveiled ${t.group.shortLabel}!`,
-              },
-              {
-                nextStateId: missState,
-                prob: 1 - t.desecrateHitProb,
-                outcomeType: 'recover',
-                label: 'Unveil missed (can cleanse via Omen of Light)',
-              },
-            ],
-          });
+          const baseProb = t.desecrateHitProb;
+          const echoesProb = 1 - (1 - baseProb) * (1 - baseProb);
+
+          const makeDesecrateAction = (
+            actId: string,
+            title: string,
+            summary: string,
+            omenKeys: CurrencyOrOmenKey[],
+            cost: number,
+            prob: number,
+            note: string
+          ) => {
+            const hitState = addState({
+              ...s,
+              hitMask: s.hitMask | (1 << t.index),
+              desecratedUsed: 1,
+            });
+            const missState = addState({
+              ...s,
+              junkP: t.side === 'prefix' ? s.junkP + 1 : s.junkP,
+              junkS: t.side === 'suffix' ? s.junkS + 1 : s.junkS,
+              desecratedUsed: 1,
+            });
+            actions.push({
+              id: actId,
+              title,
+              actionSummary: summary,
+              currencyKey: 'desecrate_bone',
+              omenKeys,
+              cost,
+              effectiveCost: cost * (isDet ? 0.78 : 1),
+              isDeterministic: false,
+              rationale: note,
+              transitions: [
+                {
+                  nextStateId: hitState,
+                  prob,
+                  outcomeType: hitState === GOAL_ID ? 'complete' : 'advance',
+                  label: `Unveiled ${t.group.shortLabel}!`,
+                },
+                {
+                  nextStateId: missState,
+                  prob: 1 - prob,
+                  outcomeType: 'recover',
+                  label: 'Unveil missed (cleanable via Omen of Light)',
+                },
+              ],
+            });
+          };
+
+          const necOmen: CurrencyOrOmenKey =
+            t.side === 'prefix' ? 'omen_sinistral_necromancy' : 'omen_dextral_necromancy';
+
+          makeDesecrateAction(
+            `desecrate_${t.group.id}`,
+            `Desecrate (${t.group.shortLabel})`,
+            `Abyssal Desecration Bone -> 3-choice unveil for ${t.group.shortLabel}`,
+            [],
+            p.desecrate_bone,
+            baseProb,
+            `3-choice Desecrated unveil gives ${Math.round(baseProb * 100)}% hit rate.`
+          );
+
+          if (openP > 0 && openS > 0) {
+            makeDesecrateAction(
+              `desecrate_necro_${t.group.id}`,
+              `${t.side === 'prefix' ? 'Sinistral' : 'Dextral'} Necromancy + Desecrate`,
+              `${t.side === 'prefix' ? 'Omen of Sinistral' : 'Omen of Dextral'} Necromancy + Bone`,
+              [necOmen],
+              p.desecrate_bone + p[necOmen],
+              baseProb,
+              `Locks Desecration strictly to ${t.side} slots (${Math.round(baseProb * 100)}% hit rate).`
+            );
+          }
+
+          makeDesecrateAction(
+            `desecrate_echoes_${t.group.id}`,
+            `Abyssal Echoes + Desecrate (${t.group.shortLabel})`,
+            `Omen of Abyssal Echoes + Desecration Bone (rerolls unveil once)`,
+            ['omen_abyssal_echoes'],
+            p.desecrate_bone + p.omen_abyssal_echoes,
+            echoesProb,
+            `Rerolls the 3-choice unveil once, boosting hit rate from ${Math.round(baseProb * 100)}% to ${Math.round(echoesProb * 100)}%.`
+          );
         }
       }
 
@@ -1144,7 +1347,7 @@ export function solveCraftPlan(
         });
       }
 
-      // 6. Annulment variants
+      // 7. Annulment variants
       if (effJunkP + effJunkS > 0 && removableTotal > 0) {
         const buildAnnul = (
           scope: 'any' | 'prefix' | 'suffix',
@@ -1249,7 +1452,7 @@ export function solveCraftPlan(
         }
       }
 
-      // 7. Chaos Orb variants (including Greater/Perfect Chaos)
+      // 8. Chaos Orb variants (including Greater/Perfect Chaos)
       if (removableTotal > 0 && effJunkP + effJunkS > 0) {
         const buildChaos = (
           scope: 'any' | 'prefix' | 'suffix' | 'whittling',
@@ -1398,16 +1601,11 @@ export function solveCraftPlan(
           );
         }
       }
-
-      // Guard unused locals
-      void lockedJunkP;
-      void lockedJunkS;
     }
 
     stateActions[id] = actions;
   }
 
-  // Policy Iteration with cached roll probabilities & tight sweep counts
   const V = new Float64Array(states.length);
   const policyIdx = new Int32Array(states.length).fill(0);
   V[GOAL_ID] = 0;
@@ -1446,7 +1644,6 @@ export function solveCraftPlan(
     }
   };
 
-  // Fast Value Iteration warm-start (25 reverse Gauss-Seidel sweeps) so V starts near V*
   for (let sweep = 0; sweep < 25; sweep++) {
     let maxDelta = 0;
     for (let id = states.length - 1; id >= 1; id--) {
@@ -1477,7 +1674,6 @@ export function solveCraftPlan(
     if (maxDelta < 1e-2) break;
   }
 
-  // Exact Policy Iteration refinement (warm-started V!)
   for (let outer = 0; outer < 6; outer++) {
     evalPolicy(true, V, 250, 1e-2, true);
     let changed = 0;
@@ -1640,27 +1836,30 @@ export function solveCraftPlan(
   if (initialState) {
     notes.push(`Solving from your pasted starting item (${initialState.label ?? base.name}).`);
   }
-  if (steps.some((s) => s.currencyKey === 'recombinator')) {
-    notes.push('Uses Recombinator opener to isolate 2 clean target mods with 0 junk before scaling.');
-  }
-  if (steps.some((s) => s.currencyKey === 'forgemark' || s.currencyKey === 'forgemark_sovereign')) {
+  if (steps.some((s) => s.currencyKey.startsWith('forgemark'))) {
     notes.push("Uses Forgemark at Varric's Reforging Bench to replace junk and fracture the result while keeping your good mods.");
+  }
+  if (steps.some((s) => s.currencyKey === 'verisium_alloy')) {
+    notes.push('Uses Verisium Alloy + Crystallisation Omen for deterministic Rare mod replacement.');
+  }
+  if (steps.some((s) => s.currencyKey.endsWith('_flux'))) {
+    notes.push('Uses Verisium Flux to convert a rolled Elemental Resistance into your target Resistance.');
   }
   if (steps.some((s) => s.currencyKey === 'fracturing')) {
     notes.push('Locks a core target modifier with a Fracturing Orb to protect it from Chaos/Annul/Essence.');
   }
   if (steps.some((s) => s.omenKeys.some((o) => o.includes('crystallisation')))) {
-    notes.push('Pairs Perfect Essence with Crystallisation Omen for a 100% deterministic guaranteed slam.');
+    notes.push('Pairs Perfect Essence/Alloy with Crystallisation Omen for a 100% deterministic slam.');
   }
   if (steps.some((s) => s.currencyKey === 'desecrate_bone')) {
-    notes.push('Uses Abyssal Desecration 3-choice unveil (with Omen of Light fallback) for late-stage target mod.');
+    notes.push('Uses Abyssal Desecration 3-choice unveil (with Necromancy/Echoes/Omen of Light support).');
   }
 
   const startPrefix = initialState ? 'From your starting item: ' : '';
   const verdict =
     mode === 'deterministic'
-      ? `${startPrefix}Maximum-Guarantee route completes in ${steps.length} main stages (${guaranteedStepsCount} deterministic) with ~${Math.round(expectedCostExalt).toLocaleString()} Ex (${expectedCostDivine.toFixed(1)} Div) expected.`
-      : `${startPrefix}Minimum Expected-Cost route averages ${Math.round(expectedCostExalt).toLocaleString()} Ex (${expectedCostDivine.toFixed(1)} Div), with 50% of crafts finishing under ${Math.round(mc.medianExalt).toLocaleString()} Ex.`;
+      ? `${startPrefix}Safest Guaranteed route completes in ${steps.length} main stages (${guaranteedStepsCount} deterministic) with ~${Math.round(expectedCostExalt).toLocaleString()} Ex (${expectedCostDivine.toFixed(1)} Div) expected.`
+      : `${startPrefix}Cheapest Expected-Cost route averages ${Math.round(expectedCostExalt).toLocaleString()} Ex (${expectedCostDivine.toFixed(1)} Div), with 50% of crafts finishing under ${Math.round(mc.medianExalt).toLocaleString()} Ex.`;
 
   return {
     mode,

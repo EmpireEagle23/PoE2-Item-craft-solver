@@ -241,14 +241,3 @@ export function getSingleRollProbabilities(
 
   return { hitProbs, junkPrefixProb, junkSuffixProb };
 }
-
-export function getRecombinatorSuccessProb(
-  modA: CompiledTarget,
-  modB: CompiledTarget
-): number {
-  const wA = Math.max(40, modA.acceptableWeight);
-  const wB = Math.max(40, modB.acceptableWeight);
-  const rarityFactor = Math.min(1, Math.pow((wA + wB) / 600, 0.2));
-  const raw = 0.24 + 0.22 * rarityFactor;
-  return Math.max(0.22, Math.min(0.48, raw));
-}

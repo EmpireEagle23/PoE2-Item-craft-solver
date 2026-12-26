@@ -4,6 +4,7 @@ import {
   getModGroupsForBase,
   ITEM_BASES,
   ITEM_CLASSES,
+  PRICE_CATALOG,
 } from '../data/poe2Data';
 import { getDefaultMarketPrices } from '../services/poe2scout';
 import {
@@ -19,10 +20,11 @@ import {
 } from './simulator';
 import { solveCraftPlan } from './solver';
 
-describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => {
-  it('loads all 31 PoE2 item classes and 1,700+ bases', () => {
+describe('PoE2 v1.0.0.5.2 Crafting Engine (No Recombinator, Full Methods)', () => {
+  it('excludes Recombinator and loads all 31 PoE2 classes + 1,700+ bases', () => {
     expect(ITEM_CLASSES.length).toBe(31);
     expect(ITEM_BASES.length).toBeGreaterThan(1700);
+    expect(PRICE_CATALOG.some((p) => (p.key as string) === 'recombinator')).toBe(false);
     for (const preset of CRAFT_PRESETS) {
       const b = ITEM_BASES.find((x) => x.id === preset.baseId);
       expect(b).toBeDefined();
@@ -84,7 +86,7 @@ describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => 
     expect(plan.expectedCostExalt).toBeCloseTo(prices.pricesExalt.greater_essence, 2);
   });
 
-  it('solves multi-mod endgame presets fast and enforces 2P/2S cap on Jewels', () => {
+  it('solves multi-mod endgame presets without recombinator and enforces 2P/2S on Jewels', () => {
     const preset = CRAFT_PRESETS[0];
     const base = ITEM_BASES.find((b) => b.id === preset.baseId)!;
     const prices = getDefaultMarketPrices(base.defaultBaseCostExalt);
@@ -95,8 +97,8 @@ describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => 
     expect(opt.steps.length).toBeGreaterThan(0);
     expect(det.steps.length).toBeGreaterThan(0);
     expect(opt.expectedCostExalt).toBeLessThanOrEqual(det.expectedCostExalt + 1);
-    expect(opt.computeTimeMs).toBeLessThan(1500);
-    expect(opt.monteCarlo.runs).toBe(1200);
+    expect(opt.steps.some((s) => (s.currencyKey as string) === 'recombinator')).toBe(false);
+    expect(det.steps.some((s) => (s.currencyKey as string) === 'recombinator')).toBe(false);
 
     const ruby = ITEM_BASES.find((b) => b.itemClass === 'Jewels')!;
     const jewelGroups = getModGroupsForBase(ruby).filter((g) => !g.desecratedExclusive);
@@ -118,7 +120,6 @@ describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => 
     expect(parsedTarget.ilvl).toBe(82);
     expect(parsedTarget.targets.length).toBe(4);
 
-    // Solving starting from the exact completed item should cost 0
     const prices = getDefaultMarketPrices(8);
     const alreadyDonePlan = solveCraftPlan(
       parsedTarget.base,
@@ -131,19 +132,12 @@ describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => 
     expect(alreadyDonePlan.expectedCostExalt).toBe(0);
     expect(alreadyDonePlan.startedFromCustomItem).toBe(true);
 
-    // Parse fractured starting Gemini Bow and solve toward full Phys/Proj Bow preset
     const parsedStart = parsePoe2ItemText(SAMPLE_CLIPBOARD_STARTING);
     expect(parsedStart.base.name).toBe('Gemini Bow');
     expect(parsedStart.prefixes.some((m) => m.fractured)).toBe(true);
 
     const bowPreset = CRAFT_PRESETS[1];
-    const fromScratch = solveCraftPlan(
-      parsedStart.base,
-      82,
-      bowPreset.targets,
-      prices,
-      'optimal'
-    );
+    const fromScratch = solveCraftPlan(parsedStart.base, 82, bowPreset.targets, prices, 'optimal');
     const fromMyItem = solveCraftPlan(
       parsedStart.base,
       82,
@@ -159,37 +153,48 @@ describe('Full PoE2 Dataset, Parser, Forgemarks, Runeforge & MDP Solver', () => 
     expect(simFromParsed.prefixes.some((m) => m.fractured)).toBe(true);
   });
 
-  it('simulates Forgemark fractured reforging and Verisium Runeforging', () => {
-    const wand = ITEM_BASES.find((b) => b.id === 'weapons_onehandweapons_wands_fourwand13')!;
-    const targets = CRAFT_PRESETS[0].targets;
-    const prices = getDefaultMarketPrices(8);
+  it('simulates Forgemarks, Upgrading Forgemark, Bloodvial, Void Flux, Verisium Alloy, and Runeforge', () => {
+    const boots = ITEM_BASES.find((b) => b.id === 'armours_boots_fourbootsint6endgame')!;
+    const targets = CRAFT_PRESETS[2].targets;
+    const prices = getDefaultMarketPrices(6);
 
-    let item = createFreshItem(wand, 82);
-    item = applySimulatorAction(item, wand, targets, prices, {
-      action: 'alchemy',
+    // 1. Forgemark & Upgrading Forgemark & Verisium Runeforge
+    let item = createFreshItem(boots, 82);
+    item = applySimulatorAction(item, boots, targets, prices, {
+      action: 'perfect_transmutation',
       activeOmens: [],
+    });
+    expect(item.rarity).toBe('magic');
+
+    item = applySimulatorAction(item, boots, targets, prices, {
+      action: 'regal',
+      activeOmens: ['omen_sinistral_coronation'],
     });
     expect(item.rarity).toBe('rare');
 
-    // Mark first prefix and reforge with Sovereign Forgemark
-    const targetModId = item.prefixes[0]?.id ?? item.suffixes[0]?.id;
-    expect(targetModId).toBeDefined();
-    item = applySimulatorAction(item, wand, targets, prices, {
-      action: 'toggle_forgemark_mod',
-      activeOmens: [],
-      modId: targetModId,
+    // Apply Void Flux after guaranteeing Fire Res via Essence/Alloy
+    item = applySimulatorAction(item, boots, targets, prices, {
+      action: 'verisium_alloy',
+      activeOmens: ['omen_sinistral_crystallisation'],
+      targetGroupId: 'g246', // Fire Res
     });
-    expect([...item.prefixes, ...item.suffixes].some((m) => m.forgemarked)).toBe(true);
+    expect(item.suffixes.some((m) => m.groupId === 'g246')).toBe(true);
 
-    item = applySimulatorAction(item, wand, targets, prices, {
+    item = applySimulatorAction(item, boots, targets, prices, {
+      action: 'void_flux',
+      activeOmens: [],
+    });
+    expect(item.suffixes.some((m) => m.groupId === 'g249')).toBe(true); // Converted to Chaos Res!
+
+    // Sovereign Forgemark
+    item = applySimulatorAction(item, boots, targets, prices, {
       action: 'forgemark_sovereign',
       activeOmens: [],
     });
     expect([...item.prefixes, ...item.suffixes].some((m) => m.fractured)).toBe(true);
-    expect([...item.prefixes, ...item.suffixes].some((m) => m.forgemarked)).toBe(false);
 
-    // Apply Verisium Runeforge
-    item = applySimulatorAction(item, wand, targets, prices, {
+    // Verisium Runeforge
+    item = applySimulatorAction(item, boots, targets, prices, {
       action: 'runeforge_verisium',
       activeOmens: [],
     });

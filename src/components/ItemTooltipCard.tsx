@@ -19,6 +19,7 @@ export function ItemTooltipCard({
   ).length;
   const isComplete = targets.length > 0 && hitCount === targets.length;
   const canForgemark =
+    !item.corrupted &&
     item.rarity === 'rare' &&
     item.itemClass !== 'Jewels' &&
     !allMods.some((m) => m.fractured);
@@ -49,6 +50,7 @@ export function ItemTooltipCard({
         <span>{m.statText}</span>
       </span>
       <span className="poe-mod-tier">
+        {m.bloodmarked ? 'BLOOD ' : ''}
         {m.forgemarked ? 'MARKED ' : ''}T{m.tier} {m.isTargetHit ? '✓' : ''}
       </span>
     </div>
@@ -58,12 +60,14 @@ export function ItemTooltipCard({
     <div className="poe-item-card">
       <div className={`poe-item-header ${item.rarity}`}>
         <div className="poe-item-name">
+          {item.sanctified ? 'Sanctified ' : ''}
           {item.runeforged ? 'Runeforged ' : ''}
           {item.name}
         </div>
         <div className="poe-item-sub">
           {item.rarity.toUpperCase()} &bull; {item.itemClass} &bull; ilvl {item.ilvl} &bull;{' '}
           {item.prefixes.length}P / {item.suffixes.length}S
+          {item.overQuality ? ` • +${item.overQuality}% Q` : ''}
         </div>
       </div>
 
@@ -73,25 +77,25 @@ export function ItemTooltipCard({
             {item.statsSummary}
           </div>
         )}
-        {item.runeforged && (
-          <div
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 5,
-              fontSize: '0.71rem',
-              color: '#a78bfa',
-              marginBottom: 6,
-            }}
-          >
-            <Shield size={12} /> {item.runicWardText ?? 'Runeforged (Runic Ward active)'}
-          </div>
-        )}
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginBottom: 5 }}>
+          {item.runeforged && (
+            <span className="tag-badge badge-essence" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Shield size={10} /> Runic Ward
+            </span>
+          )}
+          {item.catalystQuality ? (
+            <span className="tag-badge badge-det">+{item.catalystQuality}% {item.catalystTag} Catalyst</span>
+          ) : null}
+          {item.hinekoraActive && (
+            <span className="tag-badge badge-rng">Hinekora Foresight</span>
+          )}
+          {item.corrupted && <span className="tag-badge badge-omen">Corrupted</span>}
+        </div>
         {item.implicit && <div className="poe-implicit">{item.implicit}</div>}
 
         {allMods.length === 0 ? (
           <div style={{ color: 'var(--text-muted)', padding: '12px 0', fontSize: '0.78rem' }}>
-            No explicit modifiers yet. Apply Transmutation, Greater Essence, or Recombinator.
+            No explicit modifiers yet. Apply Transmutation, Greater Essence, or Alchemy.
           </div>
         ) : (
           <div>

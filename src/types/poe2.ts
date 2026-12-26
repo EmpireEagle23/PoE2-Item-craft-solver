@@ -101,10 +101,17 @@ export interface CraftPreset {
 }
 
 export type CurrencyOrOmenKey =
+  // Base tiered orbs
   | 'transmutation'
+  | 'greater_transmutation'
+  | 'perfect_transmutation'
   | 'augmentation'
+  | 'greater_augmentation'
+  | 'perfect_augmentation'
   | 'alchemy'
   | 'regal'
+  | 'greater_regal'
+  | 'perfect_regal'
   | 'exalted'
   | 'greater_exalted'
   | 'perfect_exalted'
@@ -113,31 +120,65 @@ export type CurrencyOrOmenKey =
   | 'perfect_chaos'
   | 'annulment'
   | 'fracturing'
-  | 'forgemark'
-  | 'forgemark_sovereign'
-  | 'runeforge_verisium'
   | 'divine'
-  | 'desecrate_bone'
-  | 'recombinator'
+  | 'blessed'
+  | 'sacred'
+  | 'hinekora_lock'
+  | 'vaal'
+  | 'architect_orb'
+  | 'vaal_infuser'
+  // Essences & Alloys
   | 'greater_essence'
   | 'perfect_essence'
+  | 'essence_breach'
+  | 'verisium_alloy'
+  // Verisium Fluxes & Runeforge
+  | 'blazing_flux'
+  | 'chilling_flux'
+  | 'crackling_flux'
+  | 'void_flux'
+  | 'runeforge_verisium'
+  // Forgemarks & Bloodvials
+  | 'forgemark'
+  | 'forgemark_greater'
+  | 'forgemark_sovereign'
+  | 'forgemark_upgrading'
+  | 'bloodvial'
+  // Abyssal Desecration
+  | 'desecrate_bone'
+  // Catalysts & Jewel Liquid Emotions
+  | 'catalyst'
+  | 'liquid_emotion'
+  | 'liquid_contempt'
+  // Ritual Omens
   | 'omen_sinistral_exalt'
   | 'omen_dextral_exalt'
   | 'omen_greater_exalt'
-  | 'omen_homogenising_exalt'
+  | 'omen_catalysing_exalt'
+  | 'omen_sinistral_coronation'
+  | 'omen_dextral_coronation'
+  | 'omen_sinistral_alchemy'
+  | 'omen_dextral_alchemy'
   | 'omen_sinistral_annul'
   | 'omen_dextral_annul'
+  | 'omen_greater_annul'
   | 'omen_sinistral_erasure'
   | 'omen_dextral_erasure'
   | 'omen_whittling'
   | 'omen_sinistral_crystallisation'
   | 'omen_dextral_crystallisation'
-  | 'omen_light';
+  | 'omen_sinistral_necromancy'
+  | 'omen_dextral_necromancy'
+  | 'omen_abyssal_echoes'
+  | 'omen_light'
+  | 'omen_blessed'
+  | 'omen_sanctification'
+  | 'omen_corruption';
 
 export interface PriceCatalogEntry {
   key: CurrencyOrOmenKey;
   name: string;
-  category: 'currency' | 'essence' | 'omen' | 'special';
+  category: 'currency' | 'essence' | 'omen' | 'forgemark' | 'verisium' | 'abyss' | 'finisher';
   defaultExalt: number;
   description: string;
   poe2ScoutId?: string;
@@ -162,6 +203,7 @@ export interface InitialCraftState {
   hasEssenceMod: boolean;
   hasDesecratedMod: boolean;
   runeforged?: boolean;
+  corrupted?: boolean;
   label?: string;
 }
 
@@ -231,6 +273,7 @@ export interface RolledMod {
   essenceMod?: boolean;
   desecrated?: boolean;
   forgemarked?: boolean;
+  bloodmarked?: boolean;
   isTargetHit?: boolean;
 }
 
@@ -257,6 +300,12 @@ export interface SimulatedItem {
   hasDesecratedMod: boolean;
   runeforged?: boolean;
   runicWardText?: string;
+  catalystTag?: ModTag;
+  catalystQuality?: number;
+  corrupted?: boolean;
+  sanctified?: boolean;
+  overQuality?: number;
+  hinekoraActive?: boolean;
   totalSpentExalt: number;
   log: CraftLogEntry[];
 }

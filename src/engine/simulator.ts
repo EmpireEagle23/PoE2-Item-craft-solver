@@ -5,13 +5,14 @@ import {
   rollTierStatText,
 } from '../data/poe2Data';
 import { ParsedPoe2Item } from './itemParser';
-import { compileModPool, getRecombinatorSuccessProb } from './probabilities';
+import { compileModPool } from './probabilities';
 import {
   CraftLogEntry,
   CurrencyOrOmenKey,
   ItemBase,
   MarketPrices,
   ModGroup,
+  ModTag,
   RolledMod,
   SimulatedItem,
   TargetModSpec,
@@ -109,7 +110,7 @@ function rollModFromGroup(
   targets: TargetModSpec[],
   forcedTier?: number,
   minIlvlFloor = 0,
-  flags?: { essenceMod?: boolean; desecrated?: boolean; fractured?: boolean }
+  flags?: { essenceMod?: boolean; desecrated?: boolean; fractured?: boolean; bloodmarked?: boolean }
 ): RolledMod {
   const validTiers = group.tiers.filter(
     (t) => t.ilvlReq <= ilvl && t.ilvlReq >= minIlvlFloor
@@ -153,6 +154,7 @@ function rollModFromGroup(
     essenceMod: flags?.essenceMod,
     desecrated: flags?.desecrated,
     fractured: flags?.fractured,
+    bloodmarked: flags?.bloodmarked,
     isTargetHit,
   };
 }
@@ -162,7 +164,7 @@ function rollRandomMod(
   base: ItemBase,
   targets: TargetModSpec[],
   allowedSide: 'prefix' | 'suffix' | 'both',
-  useHomogenising = false,
+  focusTags?: Set<ModTag>,
   minIlvlFloor = 0
 ): RolledMod | null {
   const sideCap = item.rarity === 'magic' ? 1 : getMaxAffixesPerSide(base);
@@ -174,18 +176,14 @@ function rollRandomMod(
     ...item.prefixes.map((m) => m.groupId),
     ...item.suffixes.map((m) => m.groupId),
   ]);
-  const activeTags = new Set([
-    ...item.prefixes.flatMap((m) => m.tags),
-    ...item.suffixes.flatMap((m) => m.tags),
-  ]);
 
   let candidates = getModGroupsForBase(base)
     .filter((g) => !g.desecratedExclusive && !existingIds.has(g.id))
     .filter((g) => {
       if (g.side === 'prefix' && !canP) return false;
       if (g.side === 'suffix' && !canS) return false;
-      if (useHomogenising && activeTags.size > 0) {
-        return g.tags.some((t) => activeTags.has(t));
+      if (focusTags && focusTags.size > 0) {
+        return g.tags.some((t) => focusTags.has(t));
       }
       return true;
     });
@@ -235,8 +233,14 @@ function addModToItem(item: SimulatedItem, mod: RolledMod): SimulatedItem {
 export interface SimulatorCommand {
   action:
     | 'transmutation'
+    | 'greater_transmutation'
+    | 'perfect_transmutation'
     | 'augmentation'
+    | 'greater_augmentation'
+    | 'perfect_augmentation'
     | 'regal'
+    | 'greater_regal'
+    | 'perfect_regal'
     | 'alchemy'
     | 'exalted'
     | 'greater_exalted'
@@ -247,20 +251,34 @@ export interface SimulatorCommand {
     | 'annulment'
     | 'fracturing'
     | 'forgemark'
+    | 'forgemark_greater'
     | 'forgemark_sovereign'
+    | 'forgemark_upgrading'
+    | 'bloodvial'
     | 'runeforge_verisium'
+    | 'verisium_alloy'
+    | 'blazing_flux'
+    | 'chilling_flux'
+    | 'crackling_flux'
+    | 'void_flux'
+    | 'catalyst'
+    | 'liquid_emotion'
+    | 'liquid_contempt'
+    | 'vaal'
+    | 'vaal_infuser'
+    | 'hinekora_lock'
     | 'toggle_forgemark_mod'
     | 'divine'
+    | 'blessed'
     | 'greater_essence'
     | 'perfect_essence'
+    | 'essence_breach'
     | 'desecrate_bone'
-    | 'recombinator'
     | 'omen_light'
     | 'reset_base';
   activeOmens: CurrencyOrOmenKey[];
   targetGroupId?: string;
   modId?: string;
-  recombPairGroupIds?: [string, string];
 }
 
 export function applySimulatorAction(
@@ -283,6 +301,7 @@ export function applySimulatorAction(
     kind: CraftLogEntry['kind']
   ): SimulatedItem => ({
     ...item,
+    hinekoraActive: false,
     totalSpentExalt: item.totalSpentExalt + costExalt,
     log: [
       { id: uid(), step: stepNum, action, costExalt, outcome, kind },
@@ -319,6 +338,20 @@ export function applySimulatorAction(
     };
   }
 
+  if (current.corrupted) {
+    return pushLog(current, 'Blocked (Corrupted)', 0, 'Corrupted items cannot be modified with standard currency.', 'info');
+  }
+
+  if (cmd.action === 'hinekora_lock') {
+    return pushLog(
+      { ...current, hinekoraActive: true },
+      "Hinekora's Lock",
+      p.hinekora_lock,
+      'Foresight active — previewing your next craft outcome safely',
+      'lock'
+    );
+  }
+
   if (cmd.action === 'runeforge_verisium') {
     if (current.runeforged) return current;
     const isFree = current.ilvl <= 55;
@@ -334,7 +367,156 @@ export function applySimulatorAction(
     );
   }
 
-  if (cmd.action === 'forgemark' || cmd.action === 'forgemark_sovereign') {
+  if (cmd.action === 'catalyst') {
+    if (base.itemClass !== 'Rings' && base.itemClass !== 'Amulets') return current;
+    const firstTargetTag = targets
+      .map((t) => getModGroupById(t.groupId)?.tags[0])
+      .find(Boolean) ?? 'resistance';
+    return pushLog(
+      { ...current, catalystTag: firstTargetTag, catalystQuality: 20 },
+      'Catalyst (+20% Quality)',
+      p.catalyst,
+      `Applied 20% ${firstTargetTag} Catalyst Quality (ready for Catalysing Exaltation)`,
+      'lock'
+    );
+  }
+
+  if (
+    cmd.action === 'blazing_flux' ||
+    cmd.action === 'chilling_flux' ||
+    cmd.action === 'crackling_flux' ||
+    cmd.action === 'void_flux'
+  ) {
+    const targetTag: ModTag =
+      cmd.action === 'blazing_flux'
+        ? 'fire'
+        : cmd.action === 'chilling_flux'
+        ? 'cold'
+        : cmd.action === 'crackling_flux'
+        ? 'lightning'
+        : 'chaos';
+    const sourceTags: ModTag[] = (['fire', 'cold', 'lightning'] as ModTag[]).filter(
+      (t) => t !== targetTag
+    );
+    const eleResMod = current.suffixes.find(
+      (m) =>
+        !m.fractured &&
+        m.tags.includes('resistance') &&
+        m.tags.some((t) => sourceTags.includes(t))
+    );
+    if (!eleResMod) {
+      return pushLog(
+        current,
+        cmd.action.replace('_', ' '),
+        0,
+        'No convertible Elemental Resistance suffix found on item',
+        'miss'
+      );
+    }
+
+    const baseGroups = getModGroupsForBase(base);
+    const destGroup = baseGroups.find(
+      (g) =>
+        g.side === 'suffix' &&
+        g.tags.includes('resistance') &&
+        g.tags.includes(targetTag) &&
+        !g.desecratedExclusive
+    );
+    if (!destGroup) return current;
+
+    const converted = rollModFromGroup(
+      destGroup,
+      current.ilvl,
+      targets,
+      Math.min(eleResMod.tier, destGroup.tiers.length)
+    );
+    const next: SimulatedItem = {
+      ...current,
+      suffixes: current.suffixes.map((m) => (m === eleResMod ? converted : m)),
+    };
+    return pushLog(
+      next,
+      cmd.action === 'void_flux'
+        ? 'Void Flux'
+        : cmd.action === 'blazing_flux'
+        ? 'Blazing Flux'
+        : cmd.action === 'chilling_flux'
+        ? 'Chilling Flux'
+        : 'Crackling Flux',
+      p[cmd.action],
+      `Transformed ${eleResMod.label} -> T${converted.tier} ${converted.label}`,
+      converted.isTargetHit ? 'hit' : 'lock'
+    );
+  }
+
+  if (cmd.action === 'forgemark_upgrading') {
+    const allMods = [...current.prefixes, ...current.suffixes];
+    const candidate =
+      allMods.find((m) => m.forgemarked && m.tier > 1) ??
+      allMods.find((m) => m.isTargetHit && m.tier > 1) ??
+      allMods.find((m) => m.tier > 1);
+    if (!candidate) return current;
+    const grp = getModGroupById(candidate.groupId);
+    if (!grp) return current;
+    const upgradedTier = Math.max(1, candidate.tier - 1);
+    const upgradedMod = rollModFromGroup(grp, current.ilvl, targets, upgradedTier, 0, {
+      fractured: candidate.fractured,
+      essenceMod: candidate.essenceMod,
+      desecrated: candidate.desecrated,
+    });
+    const next: SimulatedItem = {
+      ...current,
+      prefixes: current.prefixes.map((m) => (m === candidate ? upgradedMod : m)),
+      suffixes: current.suffixes.map((m) => (m === candidate ? upgradedMod : m)),
+    };
+    return pushLog(
+      next,
+      'Upgrading Forgemark (Sanguar)',
+      p.forgemark_upgrading,
+      `Upgraded ${candidate.label} from T${candidate.tier} -> T${upgradedTier}!`,
+      'lock'
+    );
+  }
+
+  if (cmd.action === 'bloodvial') {
+    if (current.rarity !== 'rare' || current.suffixes.length === 0) return current;
+    const victim =
+      current.suffixes.find((m) => m.forgemarked && !m.fractured) ??
+      current.suffixes.find((m) => !m.isTargetHit && !m.fractured) ??
+      current.suffixes.find((m) => !m.fractured);
+    if (!victim) return current;
+    const bloodMod: RolledMod = {
+      id: uid(),
+      groupId: `bloodforged_${uid()}`,
+      label: 'Bloodforged Suffix',
+      side: 'suffix',
+      tier: 1,
+      tierName: 'Bloodforged',
+      ilvlReq: 75,
+      statText: 'Grants Bloodforged Aspect / +12% Blood-tempered Bonus (Bloodmarked)',
+      tags: ['physical', 'life'],
+      bloodmarked: true,
+      fractured: true,
+      isTargetHit: false,
+    };
+    const next: SimulatedItem = {
+      ...current,
+      suffixes: current.suffixes.map((m) => (m === victim ? bloodMod : m)),
+    };
+    return pushLog(
+      next,
+      'Bloodvial (Bloodmark)',
+      p.bloodvial,
+      `Replaced ${victim.label} with Bloodforged Suffix [Fractured]`,
+      'lock'
+    );
+  }
+
+  if (
+    cmd.action === 'forgemark' ||
+    cmd.action === 'forgemark_greater' ||
+    cmd.action === 'forgemark_sovereign'
+  ) {
     const allMods = [...current.prefixes, ...current.suffixes];
     if (current.rarity !== 'rare' || allMods.some((m) => m.fractured)) {
       return current;
@@ -342,7 +524,6 @@ export function applySimulatorAction(
 
     let markedP = current.prefixes.filter((m) => m.forgemarked);
     let markedS = current.suffixes.filter((m) => m.forgemarked);
-    // If user didn't manually click a mod to mark, automatically target the first non-hit (junk) mod
     if (markedP.length + markedS.length === 0) {
       const junkP = current.prefixes.find((m) => !m.isTargetHit);
       const junkS = current.suffixes.find((m) => !m.isTargetHit);
@@ -352,10 +533,13 @@ export function applySimulatorAction(
     }
 
     const markedSet = new Set([...markedP, ...markedS]);
-    const floor = cmd.action === 'forgemark_sovereign' ? 50 : 0;
+    const floor =
+      cmd.action === 'forgemark_sovereign' ? 50 : cmd.action === 'forgemark_greater' ? 35 : 0;
     const labelName =
       cmd.action === 'forgemark_sovereign'
         ? "Sovereign Forgemark (Varric's Bench)"
+        : cmd.action === 'forgemark_greater'
+        ? "Greater Forgemark (Varric's Bench)"
         : "Forgemark (Varric's Bench)";
 
     let next: SimulatedItem = {
@@ -368,7 +552,7 @@ export function applySimulatorAction(
     let anyHit = false;
 
     for (const oldM of markedSet) {
-      const replacement = rollRandomMod(next, base, targets, oldM.side, false, floor);
+      const replacement = rollRandomMod(next, base, targets, oldM.side, undefined, floor);
       if (replacement) {
         const fracMod: RolledMod = { ...replacement, fractured: true, forgemarked: false };
         next = addModToItem(next, fracMod);
@@ -387,44 +571,97 @@ export function applySimulatorAction(
     );
   }
 
-  if (cmd.action === 'transmutation') {
+  if (
+    cmd.action === 'transmutation' ||
+    cmd.action === 'greater_transmutation' ||
+    cmd.action === 'perfect_transmutation'
+  ) {
     if (current.rarity !== 'normal') return current;
+    const floor =
+      cmd.action === 'perfect_transmutation'
+        ? 70
+        : cmd.action === 'greater_transmutation'
+        ? 55
+        : 0;
     const next: SimulatedItem = { ...current, rarity: 'magic' };
-    const mod = rollRandomMod(next, base, targets, 'both');
+    const mod = rollRandomMod(next, base, targets, 'both', undefined, floor);
     if (!mod) return current;
+    const name =
+      cmd.action === 'perfect_transmutation'
+        ? 'Perfect Transmutation'
+        : cmd.action === 'greater_transmutation'
+        ? 'Greater Transmutation'
+        : 'Orb of Transmutation';
     return pushLog(
       addModToItem(next, mod),
-      'Orb of Transmutation',
-      p.transmutation,
+      name,
+      p[cmd.action],
       `Rolled T${mod.tier} ${mod.label}`,
       mod.isTargetHit ? 'hit' : 'miss'
     );
   }
 
-  if (cmd.action === 'augmentation') {
+  if (
+    cmd.action === 'augmentation' ||
+    cmd.action === 'greater_augmentation' ||
+    cmd.action === 'perfect_augmentation'
+  ) {
     if (current.rarity !== 'magic' || current.prefixes.length + current.suffixes.length >= 2) {
       return current;
     }
-    const mod = rollRandomMod(current, base, targets, 'both');
+    const floor =
+      cmd.action === 'perfect_augmentation'
+        ? 70
+        : cmd.action === 'greater_augmentation'
+        ? 55
+        : 0;
+    const mod = rollRandomMod(current, base, targets, 'both', undefined, floor);
     if (!mod) return current;
+    const name =
+      cmd.action === 'perfect_augmentation'
+        ? 'Perfect Augmentation'
+        : cmd.action === 'greater_augmentation'
+        ? 'Greater Augmentation'
+        : 'Orb of Augmentation';
     return pushLog(
       addModToItem(current, mod),
-      'Orb of Augmentation',
-      p.augmentation,
+      name,
+      p[cmd.action],
       `Added T${mod.tier} ${mod.label}`,
       mod.isTargetHit ? 'hit' : 'miss'
     );
   }
 
-  if (cmd.action === 'regal') {
+  if (
+    cmd.action === 'regal' ||
+    cmd.action === 'greater_regal' ||
+    cmd.action === 'perfect_regal'
+  ) {
     if (current.rarity !== 'magic') return current;
+    const sin = omens.has('omen_sinistral_coronation');
+    const dex = omens.has('omen_dextral_coronation');
+    const side = sin && !dex ? 'prefix' : dex && !sin ? 'suffix' : 'both';
+    const floor =
+      cmd.action === 'perfect_regal' ? 70 : cmd.action === 'greater_regal' ? 55 : 0;
+
+    let cost = p[cmd.action];
+    const parts = [
+      cmd.action === 'perfect_regal'
+        ? 'Perfect Regal Orb'
+        : cmd.action === 'greater_regal'
+        ? 'Greater Regal Orb'
+        : 'Regal Orb',
+    ];
+    if (sin && !dex) { cost += p.omen_sinistral_coronation; parts.push('Sinistral Coronation'); }
+    if (dex && !sin) { cost += p.omen_dextral_coronation; parts.push('Dextral Coronation'); }
+
     let next: SimulatedItem = { ...current, rarity: 'rare' };
-    const mod = rollRandomMod(next, base, targets, 'both');
+    const mod = rollRandomMod(next, base, targets, side, undefined, floor);
     if (mod) next = addModToItem(next, mod);
     return pushLog(
       next,
-      'Regal Orb',
-      p.regal,
+      parts.join(' + '),
+      cost,
       mod ? `Upgraded to Rare + T${mod.tier} ${mod.label}` : 'Upgraded to Rare',
       mod?.isTargetHit ? 'hit' : 'miss'
     );
@@ -432,20 +669,40 @@ export function applySimulatorAction(
 
   if (cmd.action === 'alchemy') {
     if (current.rarity !== 'normal') return current;
+    const sin = omens.has('omen_sinistral_alchemy');
+    const dex = omens.has('omen_dextral_alchemy');
+    let cost = p.alchemy;
+    let label = 'Orb of Alchemy';
+    if (sin && !dex) { cost += p.omen_sinistral_alchemy; label += ' + Sinistral Alchemy'; }
+    if (dex && !sin) { cost += p.omen_dextral_alchemy; label += ' + Dextral Alchemy'; }
+
     let next: SimulatedItem = { ...current, rarity: 'rare' };
     const added: RolledMod[] = [];
-    for (let i = 0; i < Math.min(4, maxPerSide * 2); i++) {
-      const m = rollRandomMod(next, base, targets, 'both');
-      if (m) {
-        next = addModToItem(next, m);
-        added.push(m);
+    if (sin && !dex) {
+      for (let i = 0; i < maxPerSide; i++) {
+        const m = rollRandomMod(next, base, targets, 'prefix');
+        if (m) { next = addModToItem(next, m); added.push(m); }
+      }
+      const s = rollRandomMod(next, base, targets, 'suffix');
+      if (s) { next = addModToItem(next, s); added.push(s); }
+    } else if (dex && !sin) {
+      for (let i = 0; i < maxPerSide; i++) {
+        const m = rollRandomMod(next, base, targets, 'suffix');
+        if (m) { next = addModToItem(next, m); added.push(m); }
+      }
+      const pr = rollRandomMod(next, base, targets, 'prefix');
+      if (pr) { next = addModToItem(next, pr); added.push(pr); }
+    } else {
+      for (let i = 0; i < Math.min(4, maxPerSide * 2); i++) {
+        const m = rollRandomMod(next, base, targets, 'both');
+        if (m) { next = addModToItem(next, m); added.push(m); }
       }
     }
     const hits = added.filter((m) => m.isTargetHit).length;
     return pushLog(
       next,
-      'Orb of Alchemy',
-      p.alchemy,
+      label,
+      cost,
       `Upgraded to Rare with ${added.length} mods (${hits} target hit${hits === 1 ? '' : 's'})`,
       hits > 0 ? 'hit' : 'miss'
     );
@@ -460,7 +717,7 @@ export function applySimulatorAction(
     const sin = omens.has('omen_sinistral_exalt');
     const dex = omens.has('omen_dextral_exalt');
     const greaterOmen = omens.has('omen_greater_exalt');
-    const homo = omens.has('omen_homogenising_exalt');
+    const catOmen = omens.has('omen_catalysing_exalt') && Boolean(current.catalystTag);
     const side = sin && !dex ? 'prefix' : dex && !sin ? 'suffix' : 'both';
 
     const floor =
@@ -476,13 +733,14 @@ export function applySimulatorAction(
     if (sin && !dex) { cost += p.omen_sinistral_exalt; usedLabels.push('Sinistral Exaltation'); }
     if (dex && !sin) { cost += p.omen_dextral_exalt; usedLabels.push('Dextral Exaltation'); }
     if (greaterOmen) { cost += p.omen_greater_exalt; usedLabels.push('Greater Exaltation'); }
-    if (homo) { cost += p.omen_homogenising_exalt; usedLabels.push('Homogenising Exaltation'); }
+    if (catOmen) { cost += p.omen_catalysing_exalt; usedLabels.push('Catalysing Exaltation'); }
 
-    let next = current;
+    const focusTags = catOmen && current.catalystTag ? new Set([current.catalystTag]) : undefined;
+    let next: SimulatedItem = catOmen ? { ...current, catalystQuality: 0 } : current;
     const count = greaterOmen ? 2 : 1;
     const added: RolledMod[] = [];
     for (let i = 0; i < count; i++) {
-      const m = rollRandomMod(next, base, targets, side, homo, floor);
+      const m = rollRandomMod(next, base, targets, side, focusTags, floor);
       if (m) {
         next = addModToItem(next, m);
         added.push(m);
@@ -503,35 +761,46 @@ export function applySimulatorAction(
     if (current.rarity === 'normal') return current;
     const sin = omens.has('omen_sinistral_annul');
     const dex = omens.has('omen_dextral_annul');
+    const greaterAnnul = omens.has('omen_greater_annul');
 
     const removableP = current.prefixes.filter((m) => !m.fractured);
     const removableS = current.suffixes.filter((m) => !m.fractured);
-    const poolMods = [
+    let poolMods = [
       ...(dex && !sin ? [] : removableP),
       ...(sin && !dex ? [] : removableS),
     ];
     if (poolMods.length === 0) return current;
 
-    const victim = poolMods[Math.floor(Math.random() * poolMods.length)];
-    const next: SimulatedItem = {
-      ...current,
-      prefixes: current.prefixes.filter((m) => m !== victim),
-      suffixes: current.suffixes.filter((m) => m !== victim),
-      hasDesecratedMod: victim.desecrated ? false : current.hasDesecratedMod,
-      hasEssenceMod: victim.essenceMod ? false : current.hasEssenceMod,
-    };
+    const count = greaterAnnul ? Math.min(2, poolMods.length) : 1;
+    const victims: RolledMod[] = [];
+    let next = current;
+    for (let i = 0; i < count; i++) {
+      const idx = Math.floor(Math.random() * poolMods.length);
+      const v = poolMods[idx];
+      victims.push(v);
+      poolMods = poolMods.filter((m) => m !== v);
+      next = {
+        ...next,
+        prefixes: next.prefixes.filter((m) => m !== v),
+        suffixes: next.suffixes.filter((m) => m !== v),
+        hasDesecratedMod: v.desecrated ? false : next.hasDesecratedMod,
+        hasEssenceMod: v.essenceMod ? false : next.hasEssenceMod,
+      };
+    }
 
     let cost = p.annulment;
-    let label = 'Orb of Annulment';
-    if (sin && !dex) { cost += p.omen_sinistral_annul; label = 'Sinistral Annulment + Annul'; }
-    if (dex && !sin) { cost += p.omen_dextral_annul; label = 'Dextral Annulment + Annul'; }
+    const parts = ['Orb of Annulment'];
+    if (sin && !dex) { cost += p.omen_sinistral_annul; parts.push('Sinistral Annulment'); }
+    if (dex && !sin) { cost += p.omen_dextral_annul; parts.push('Dextral Annulment'); }
+    if (greaterAnnul) { cost += p.omen_greater_annul; parts.push('Greater Annulment'); }
 
+    const anyHitLost = victims.some((v) => v.isTargetHit);
     return pushLog(
       next,
-      label,
+      parts.join(' + '),
       cost,
-      `Removed T${victim.tier} ${victim.label}`,
-      victim.isTargetHit ? 'miss' : 'hit'
+      `Removed ${victims.map((v) => `T${v.tier} ${v.label}`).join(' & ')}`,
+      anyHitLost ? 'miss' : 'hit'
     );
   }
 
@@ -572,7 +841,7 @@ export function applySimulatorAction(
       hasEssenceMod: victim.essenceMod ? false : current.hasEssenceMod,
     };
 
-    const added = rollRandomMod(next, base, targets, 'both', false, floor);
+    const added = rollRandomMod(next, base, targets, 'both', undefined, floor);
     if (added) next = addModToItem(next, added);
 
     let cost = p[cmd.action];
@@ -615,19 +884,42 @@ export function applySimulatorAction(
     );
   }
 
-  if (cmd.action === 'divine') {
+  if (cmd.action === 'divine' || cmd.action === 'blessed') {
     const reroll = (m: RolledMod): RolledMod => {
       const grp = getModGroupById(m.groupId);
       const tier = grp?.tiers.find((t) => t.tier === m.tier);
       if (!tier) return m;
       return { ...m, statText: rollTierStatText(tier.text, Math.random()) };
     };
+    const isSanctify = cmd.action === 'divine' && omens.has('omen_sanctification') && current.rarity === 'rare';
+    const isBlessedOmen = cmd.action === 'divine' && omens.has('omen_blessed');
+    const cost =
+      cmd.action === 'blessed'
+        ? p.blessed
+        : p.divine + (isSanctify ? p.omen_sanctification : 0) + (isBlessedOmen ? p.omen_blessed : 0);
     const next: SimulatedItem = {
       ...current,
-      prefixes: current.prefixes.map(reroll),
-      suffixes: current.suffixes.map(reroll),
+      sanctified: current.sanctified || isSanctify,
+      prefixes: isBlessedOmen ? current.prefixes : current.prefixes.map(reroll),
+      suffixes: isBlessedOmen ? current.suffixes : current.suffixes.map(reroll),
     };
-    return pushLog(next, 'Divine Orb', p.divine, 'Rerolled modifier values within tiers', 'info');
+    return pushLog(
+      next,
+      isSanctify
+        ? 'Omen of Sanctification + Divine Orb'
+        : isBlessedOmen
+        ? 'Omen of the Blessed + Divine Orb'
+        : cmd.action === 'blessed'
+        ? 'Blessed Orb'
+        : 'Divine Orb',
+      cost,
+      isSanctify
+        ? 'Item Sanctified & modifier rolls randomised!'
+        : isBlessedOmen || cmd.action === 'blessed'
+        ? 'Rerolled Implicit modifier values'
+        : 'Rerolled explicit modifier values within tiers',
+      'info'
+    );
   }
 
   if (cmd.action === 'greater_essence') {
@@ -648,10 +940,21 @@ export function applySimulatorAction(
     );
   }
 
-  if (cmd.action === 'perfect_essence') {
-    if (current.rarity !== 'rare' || current.hasEssenceMod || !cmd.targetGroupId) return current;
-    const grp = getModGroupById(cmd.targetGroupId);
-    if (!grp || !grp.essenceFamily) return current;
+  if (
+    cmd.action === 'perfect_essence' ||
+    cmd.action === 'essence_breach' ||
+    cmd.action === 'verisium_alloy' ||
+    cmd.action === 'liquid_emotion' ||
+    cmd.action === 'liquid_contempt'
+  ) {
+    if (current.rarity !== 'rare') return current;
+    const isEssenceType = cmd.action === 'perfect_essence' || cmd.action === 'essence_breach';
+    if (isEssenceType && current.hasEssenceMod) return current;
+
+    const grp = cmd.targetGroupId
+      ? getModGroupById(cmd.targetGroupId)
+      : getModGroupsForBase(base).find((g) => !g.desecratedExclusive);
+    if (!grp) return current;
 
     const sin = omens.has('omen_sinistral_crystallisation');
     const dex = omens.has('omen_dextral_crystallisation');
@@ -676,13 +979,32 @@ export function applySimulatorAction(
       grp.side === 'prefix' ? afterRemove.prefixes.length : afterRemove.suffixes.length;
     if (sideCount >= maxPerSide) return current;
 
-    const mod = rollModFromGroup(grp, current.ilvl, targets, grp.perfectEssenceTier ?? 1, 0, {
-      essenceMod: true,
-    });
-    const next = addModToItem({ ...afterRemove, hasEssenceMod: true }, mod);
+    const fracturesNew =
+      cmd.action === 'essence_breach' || cmd.action === 'liquid_contempt';
+    if (fracturesNew && [...afterRemove.prefixes, ...afterRemove.suffixes].some((m) => m.fractured)) {
+      return current;
+    }
 
-    let cost = p.perfect_essence;
-    let label = `Perfect Essence (${grp.shortLabel})`;
+    const mod = rollModFromGroup(grp, current.ilvl, targets, grp.perfectEssenceTier ?? 1, 0, {
+      essenceMod: isEssenceType,
+      fractured: fracturesNew,
+    });
+    const next = addModToItem(
+      { ...afterRemove, hasEssenceMod: isEssenceType ? true : afterRemove.hasEssenceMod },
+      mod
+    );
+
+    let cost = p[cmd.action];
+    let label =
+      cmd.action === 'verisium_alloy'
+        ? `Verisium Alloy (${grp.shortLabel})`
+        : cmd.action === 'essence_breach'
+        ? `Essence of the Breach (${grp.shortLabel})`
+        : cmd.action === 'liquid_contempt'
+        ? `Potent Liquid Contempt (${grp.shortLabel})`
+        : cmd.action === 'liquid_emotion'
+        ? `Delirium Liquid (${grp.shortLabel})`
+        : `Perfect Essence (${grp.shortLabel})`;
     if (sin && !dex) { cost += p.omen_sinistral_crystallisation; label += ' + Sinistral Cryst.'; }
     if (dex && !sin) { cost += p.omen_dextral_crystallisation; label += ' + Dextral Cryst.'; }
 
@@ -690,13 +1012,17 @@ export function applySimulatorAction(
       next,
       label,
       cost,
-      `Removed ${victim.label} -> Guaranteed T${mod.tier} ${mod.label}`,
+      `Removed ${victim.label} -> Guaranteed T${mod.tier} ${mod.label}${fracturesNew ? ' [Fractured]' : ''}`,
       victim.isTargetHit ? 'miss' : 'lock'
     );
   }
 
   if (cmd.action === 'desecrate_bone') {
     if (current.rarity !== 'rare' || current.hasDesecratedMod) return current;
+    const sinNecro = omens.has('omen_sinistral_necromancy');
+    const dexNecro = omens.has('omen_dextral_necromancy');
+    const echoes = omens.has('omen_abyssal_echoes');
+
     const pool = compileModPool(base, current.ilvl, targets);
     const target =
       pool.targets.find((t) => t.group.id === cmd.targetGroupId && t.canDesecrate) ??
@@ -707,13 +1033,20 @@ export function applySimulatorAction(
     if (openP + openS === 0) return current;
 
     const desiredSide =
-      target && ((target.side === 'prefix' && openP > 0) || (target.side === 'suffix' && openS > 0))
+      sinNecro && !dexNecro && openP > 0
+        ? 'prefix'
+        : dexNecro && !sinNecro && openS > 0
+        ? 'suffix'
+        : target && ((target.side === 'prefix' && openP > 0) || (target.side === 'suffix' && openS > 0))
         ? target.side
         : openP > 0
         ? 'prefix'
         : 'suffix';
 
-    const hit = target && target.side === desiredSide && Math.random() < target.desecrateHitProb;
+    const baseProb = target && target.side === desiredSide ? target.desecrateHitProb : 0;
+    const hitProb = echoes ? 1 - (1 - baseProb) * (1 - baseProb) : baseProb;
+    const hit = target && Math.random() < hitProb;
+
     const mod = hit
       ? rollModFromGroup(target.group, current.ilvl, targets, undefined, 0, { desecrated: true })
       : (() => {
@@ -722,11 +1055,18 @@ export function applySimulatorAction(
         })();
 
     if (!mod) return current;
+
+    let cost = p.desecrate_bone;
+    const parts = ['Abyssal Desecration Bone'];
+    if (sinNecro && !dexNecro) { cost += p.omen_sinistral_necromancy; parts.push('Sinistral Necromancy'); }
+    if (dexNecro && !sinNecro) { cost += p.omen_dextral_necromancy; parts.push('Dextral Necromancy'); }
+    if (echoes) { cost += p.omen_abyssal_echoes; parts.push('Abyssal Echoes'); }
+
     const next = addModToItem({ ...current, hasDesecratedMod: true }, mod);
     return pushLog(
       next,
-      'Abyssal Desecration Bone',
-      p.desecrate_bone,
+      parts.join(' + '),
+      cost,
       hit ? `Unveiled T${mod.tier} ${mod.label}!` : `Unveil missed (${mod.label}) — use Omen of Light to reset`,
       hit ? 'hit' : 'miss'
     );
@@ -750,53 +1090,48 @@ export function applySimulatorAction(
     );
   }
 
-  if (cmd.action === 'recombinator') {
-    const pool = compileModPool(base, current.ilvl, targets);
-    const tA =
-      pool.targets.find((t) => t.group.id === cmd.recombPairGroupIds?.[0]) ?? pool.targets[0];
-    const tB =
-      pool.targets.find((t) => t.group.id === cmd.recombPairGroupIds?.[1]) ?? pool.targets[1];
-    if (!tA || !tB || tA.group.id === tB.group.id) return current;
+  if (cmd.action === 'vaal' || cmd.action === 'vaal_infuser') {
+    const isInfuser = cmd.action === 'vaal_infuser';
+    const corruptOmen = !isInfuser && omens.has('omen_corruption');
+    const cost = p[cmd.action] + (corruptOmen ? p.omen_corruption : 0);
 
-    const prob = getRecombinatorSuccessProb(tA, tB);
-    const cost = p.recombinator + prices.baseCostExalt * 2 + p.greater_essence;
-    const success = Math.random() < prob;
-
-    if (!success) {
-      const fresh = createFreshItem(base, current.ilvl);
-      return {
-        ...fresh,
-        totalSpentExalt: current.totalSpentExalt + cost,
-        log: [
-          {
-            id: uid(),
-            step: stepNum,
-            action: `Recombinator (${tA.group.shortLabel} + ${tB.group.shortLabel})`,
-            costExalt: cost,
-            outcome: `Merge failed (${Math.round(prob * 100)}% odds) — item destroyed`,
-            kind: 'reset',
-          },
-          ...current.log.slice(0, 49),
-        ],
+    if (isInfuser) {
+      const bricksOrCorrupts = Math.random() < 0.35;
+      const next: SimulatedItem = {
+        ...current,
+        overQuality: Math.min(30, (current.overQuality ?? 20) + 10),
+        corrupted: bricksOrCorrupts,
       };
+      return pushLog(
+        next,
+        'Vaal Infuser',
+        cost,
+        bricksOrCorrupts
+          ? 'Over-max Quality +10% applied & item Corrupted!'
+          : 'Over-max Quality +10% applied cleanly (Uncorrupted)!',
+        bricksOrCorrupts ? 'miss' : 'lock'
+      );
     }
 
-    const modA = rollModFromGroup(tA.group, current.ilvl, targets, tA.spec.minTier);
-    const modB = rollModFromGroup(tB.group, current.ilvl, targets, tB.spec.minTier);
-    let next: SimulatedItem = {
-      ...createFreshItem(base, current.ilvl),
-      rarity: 'rare',
-      totalSpentExalt: current.totalSpentExalt,
-      log: current.log,
-    };
-    next = addModToItem(next, modA);
-    next = addModToItem(next, modB);
+    const roll = Math.random();
+    if (!corruptOmen && roll < 0.25) {
+      return pushLog({ ...current, corrupted: true }, 'Vaal Orb', cost, 'Corrupted — no change', 'info');
+    }
+    if (roll < 0.6) {
+      return pushLog(
+        { ...current, corrupted: true, implicit: `${current.implicit ? current.implicit + '; ' : ''}+Corrupted Enchantment` },
+        corruptOmen ? 'Omen of Corruption + Vaal Orb' : 'Vaal Orb',
+        cost,
+        'Corrupted with a new Vaal Enchantment!',
+        'lock'
+      );
+    }
     return pushLog(
-      next,
-      `Recombinator (${tA.group.shortLabel} + ${tB.group.shortLabel})`,
+      { ...current, corrupted: true },
+      corruptOmen ? 'Omen of Corruption + Vaal Orb' : 'Vaal Orb',
       cost,
-      `Merged! Clean 2-mod Rare with ${modA.label} & ${modB.label}`,
-      'lock'
+      'Corrupted — unpredictable modifier outcome',
+      'miss'
     );
   }
 

@@ -335,7 +335,7 @@ export function RouteOptimizerPanel({
           >
             <CheckCircle2 size={16} />
             <span>
-              Item Complete! Optional endgame polish: Verisium Anvil (Runeforge) for Runic Ward, or Divine Orbs to perfect numeric rolls.
+              Item Complete! Optional finishers: Verisium Anvil (Runeforge), Catalysts, Upgrading Forgemark (+1 Tier), Divine Orbs, or Vaal Infuser.
             </span>
           </div>
         </div>
